@@ -160,6 +160,8 @@ function parsePage(html: string, finalUrl: string): Details | null {
 
   let title = amz.title || ld.title || meta['og:title'] || meta['twitter:title'] || (pageTitle && decode(pageTitle));
   if (title && BLOCKED_TITLE.test(title)) title = undefined;
+  // Just the store's name (e.g. "Amazon.com") isn't a product title.
+  if (title && [host, meta['og:site_name']].some((n) => n && title!.trim().toLowerCase() === n.toLowerCase())) title = undefined;
 
   let image = amz.image || meta['og:image'] || meta['og:image:secure_url'] || meta['twitter:image'] || ld.image;
   try {
@@ -179,7 +181,11 @@ function parsePage(html: string, finalUrl: string): Details | null {
 async function fetchViaReader(url: string): Promise<string | null> {
   try {
     const res = await fetch('https://r.jina.ai/' + url, {
-      headers: { 'X-Return-Format': 'html' },
+      headers: {
+        'X-Return-Format': 'html',
+        // Optional free key from jina.ai: higher limits and fewer blocked stores.
+        ...(process.env.JINA_API_KEY ? { Authorization: `Bearer ${process.env.JINA_API_KEY}` } : {}),
+      },
       signal: AbortSignal.timeout(20000),
       cache: 'no-store',
     });
