@@ -1,25 +1,11 @@
 import { NextResponse } from 'next/server';
 import { cleanUrl } from '@/lib/wishlist';
-import { fetchWishlistPage, StoreFetchError, UnsafeWishlistUrl } from '@/lib/wishlist-fetch';
+import { amazonPage, decode, fromAmazon } from '@/lib/wishlist-parse';
 
 // GET ?url=... -> { title, image, price, store, url, partial, note? }
 // Reads the product page's own tags (Open Graph, product JSON-LD, Amazon markup).
-// If the store blocks our server, falls back to the free Jina Reader (r.jina.ai).
-// If a store blocks us, we still return what the link itself tells us, so people can fill in
-// the rest and save. Only unsafe links are refused.
-export function decode(s: string) {
-  return s
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
-    .replace(/&#0?39;|&apos;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
-    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
-    .replace(/\s+/g, ' ')
-    .trim();
-}
+// If the store blocks our server (Amazon does), falls back to the free Jina Reader (r.jina.ai).
+// If both fail, we still return what the link itself tells us, so people can fill in the rest and save.
 
 function metaTags(html: string) {
   const out: Record<string, string> = {};
@@ -68,14 +54,6 @@ function fromJsonLd(html: string): Found {
     }
   }
   return {};
-}
-
-function fromAmazon(html: string): Found {
-  const title = /id=["']productTitle["'][^>]*>([\s\S]*?)<\/span>/i.exec(html)?.[1];
-  const image =
-    /data-old-hires=["']([^"']+)["']/i.exec(html)?.[1] || /"hiRes":"(https:[^"]+)"/.exec(html)?.[1];
-  const price = /class=["']a-offscreen["'][^>]*>\s*([^<]+)</i.exec(html)?.[1];
-  return { title: title && decode(title), image: image || undefined, price: price && decode(price) };
 }
 
 /**
@@ -176,21 +154,49 @@ function parsePage(html: string, finalUrl: string): Details | null {
   return { title: title?.trim() || undefined, image, price, store: meta['og:site_name'] || host };
 }
 
+const HEADERS = {
+  'User-Agent':
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
+  Accept: 'text/html,application/xhtml+xml',
+  'Accept-Language': 'en-US,en;q=0.9',
+};
+
+/** Loads the page from our server. `url` is where redirects ended up (even if the store then blocked us). */
+async function fetchDirect(link: string): Promise<{ url: string; html: string | null }> {
+  try {
+    const res = await fetch(link, {
+      // Target serves its price JSON-LD to link-preview crawlers, not browser requests.
+      headers: /(^|\.)target\.com$/i.test(new URL(link).hostname) ? { ...HEADERS, 'User-Agent': 'Twitterbot/1.0' } : HEADERS,
+      redirect: 'follow',
+      signal: AbortSignal.timeout(8000),
+      cache: 'no-store',
+    });
+    if (!res.ok) console.warn('Wishlist direct fetch: HTTP', res.status, prettyHost(res.url || link));
+    return { url: res.url || link, html: res.ok ? await res.text() : null };
+  } catch (error) {
+    console.warn('Wishlist direct fetch failed:', error instanceof Error ? error.message : error, prettyHost(link));
+    return { url: link, html: null };
+  }
+}
+
 // Some stores (Amazon) block requests from cloud servers like Vercel. Jina Reader is a free
 // public page reader that fetches the page from its own network and returns the HTML.
-async function fetchViaReader(url: string): Promise<string | null> {
+async function fetchViaReader(url: string, fresh: boolean): Promise<string | null> {
   try {
     const res = await fetch('https://r.jina.ai/' + url, {
       headers: {
         'X-Return-Format': 'html',
+        ...(fresh ? { 'X-No-Cache': 'true' } : {}),
         // Optional free key from jina.ai: higher limits and fewer blocked stores.
         ...(process.env.JINA_API_KEY ? { Authorization: `Bearer ${process.env.JINA_API_KEY}` } : {}),
       },
       signal: AbortSignal.timeout(20000),
       cache: 'no-store',
     });
+    if (!res.ok) console.warn('Wishlist reader failed: HTTP', res.status, prettyHost(url));
     return res.ok ? await res.text() : null;
-  } catch {
+  } catch (error) {
+    console.warn('Wishlist reader failed:', error instanceof Error ? error.message : error, prettyHost(url));
     return null;
   }
 }
@@ -199,24 +205,14 @@ export async function previewProduct(input: unknown) {
   const url = cleanUrl(input);
   if (!url) return NextResponse.json({ error: 'That doesn’t look like a link.' }, { status: 400 });
 
-  let finalUrl = url;
-  let found: Details | null = null;
-  try {
-    const page = await fetchWishlistPage(url);
-    finalUrl = page.url;
-    found = parsePage(page.html, finalUrl);
-  } catch (error) {
-    if (error instanceof UnsafeWishlistUrl) {
-      return NextResponse.json({ error: error.message }, { status: 400 });
-    }
-    if (error instanceof StoreFetchError) finalUrl = error.url;
-    console.warn('Wishlist direct fetch failed:', error instanceof Error ? error.message : 'Unknown error', prettyHost(finalUrl));
-  }
+  const direct = await fetchDirect(url);
+  const finalUrl = direct.url;
+  let found = direct.html ? parsePage(direct.html, finalUrl) : null;
 
-  // Blocked or missing details: try again through the page reader and fill in the gaps.
-  // finalUrl already passed the public-address checks above.
-  if (!found || !found.title || !found.image || !found.price) {
-    const html = await fetchViaReader(finalUrl);
+  // Blocked or missing details: read it through Jina and fill the gaps. If that comes back
+  // without a name or photo (a robot check), try once more skipping Jina's cache.
+  for (let attempt = 0; attempt < 2 && !(found?.title && found.image && found.price); attempt++) {
+    const html = await fetchViaReader(amazonPage(finalUrl) || finalUrl, attempt > 0);
     const viaReader = html ? parsePage(html, finalUrl) : null;
     if (viaReader) {
       found = found
@@ -228,6 +224,7 @@ export async function previewProduct(input: unknown) {
           }
         : viaReader;
     }
+    if (viaReader?.title && viaReader.image) break; // the page loaded; a missing price just isn't listed
   }
 
   if (!found) return fromLinkOnly(finalUrl);

@@ -1,6 +1,8 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { amazonPage, fromAmazon } from '@/lib/wishlist-parse';
 
 const API = '/api/wishlist';
 const GROUP_KEY = 'xmas-wl:group';
@@ -351,6 +353,25 @@ function Thumb({ src, alt }: { src: string | null; alt: string }) {
 }
 
 // ---------------------------------------------------------------- add / edit
+// Amazon blocks our server. If the server couldn't read an Amazon page, this browser reads it through
+// Jina Reader instead, retrying once past Jina's cache in case it had saved a robot-check page.
+async function readAmazonHere(link: string) {
+  const page = amazonPage(link);
+  if (!page) return null;
+  for (const fresh of [false, true]) {
+    try {
+      const r = await fetch('https://r.jina.ai/' + page, {
+        headers: { 'X-Return-Format': 'html', ...(fresh ? { 'X-No-Cache': 'true' } : {}) },
+      });
+      const found = r.ok ? fromAmazon(await r.text()) : null;
+      if (found?.title) return found;
+    } catch {
+      // fall through: the form still lets them type the details in
+    }
+  }
+  return null;
+}
+
 // Paste a link → name, price, photo and store fill in. Only fields we couldn't read are shown; notes always.
 function ItemForm({ groupCode, initial, onClose, onSave }: { groupCode: string; initial: Item | null; onClose: () => void; onSave: (d: Draft) => Promise<void> }) {
   const [d, setD] = useState<Draft>(
@@ -402,6 +423,10 @@ function ItemForm({ groupCode, initial, onClose, onSave }: { groupCode: string; 
         setLastLooked(url);
         setHint('We couldn’t check this link. Enter the product details manually.');
         return next;
+      }
+      if (!j.title || !j.image || j.note) {
+        const amz = await readAmazonHere(j.url || url);
+        if (amz) Object.assign(j, { title: amz.title, image: amz.image || j.image, price: amz.price || j.price, note: undefined });
       }
       const next: Draft = {
         ...d,
@@ -455,12 +480,13 @@ function ItemForm({ groupCode, initial, onClose, onSave }: { groupCode: string; 
 
   const show = (k: Field) => manual || missing.has(k);
 
-  return (
+  // Rendered into <body> so it sits above the sticky navbar (the page's <main> is its own z-10 layer).
+  return createPortal(
     <div className="fixed inset-0 z-[100] flex items-end justify-center bg-black/60 p-0 sm:items-center sm:p-4" onClick={onClose}>
       <form
         onSubmit={submit}
         onClick={(e) => e.stopPropagation()}
-        className="xwl-card max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-b-none p-5 sm:rounded-b-2xl"
+        className="xwl-card max-h-[92dvh] w-full max-w-lg overflow-y-auto rounded-b-none p-5 sm:rounded-b-2xl"
       >
         <div className="flex items-center justify-between">
           <h3 className="xwl-title text-2xl" style={{ color: '#14532d', textShadow: 'none' }}>{initial ? 'Edit item' : 'Add to my list'}</h3>
@@ -564,7 +590,8 @@ function ItemForm({ groupCode, initial, onClose, onSave }: { groupCode: string; 
           {manual ? 'Use a link instead' : 'No link? Type it in'}
         </button>
       </form>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

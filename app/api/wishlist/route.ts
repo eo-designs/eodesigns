@@ -1,6 +1,5 @@
 import { NextResponse } from 'next/server';
 import { SHARED_KEY, TABLE, clean, cleanUrl, db, findGroup, isShared, keysFor, writeKey } from '@/lib/wishlist';
-import { UnsafeWishlistUrl, validateUrl } from '@/lib/wishlist-fetch';
 
 export const dynamic = 'force-dynamic';
 
@@ -37,16 +36,6 @@ function fields(b: Record<string, unknown>) {
 
 // Saving only stores the link (we never visit it here), so a quick shape check is enough:
 // http(s), a normal port, a real domain name.
-function unsafeLink(url: string | null) {
-  if (!url) return null;
-  try {
-    validateUrl(new URL(url));
-    return null;
-  } catch (e) {
-    return bad(e instanceof UnsafeWishlistUrl ? e.message : 'That doesn’t look like a link.');
-  }
-}
-
 // Same wish added in two families before lists were shared → keep one.
 const dupKey = (r: Row) =>
   `${r.person}|${(r.url || '').replace(/#.*$/, '').toLowerCase() || 'title:' + r.title.trim().toLowerCase()}|${(r.notes || '').trim().toLowerCase()}`;
@@ -111,8 +100,6 @@ export async function POST(req: Request) {
   if (!group || !group.names.includes(b.person)) return bad('Unknown group or person', 404);
   const f = fields(b);
   if (!f.title) return bad('Item needs a name');
-  const unsafe = unsafeLink(f.url);
-  if (unsafe) return unsafe;
   const { data, error } = await client
     .from(TABLE)
     .insert({ group_key: writeKey(group, b.person), person: b.person, ...f })
@@ -131,8 +118,6 @@ export async function PATCH(req: Request) {
   if (!group || !group.names.includes(b.person) || typeof b.id !== 'string') return bad('Bad request');
   const f = fields(b);
   if (!f.title) return bad('Item needs a name');
-  const unsafe = unsafeLink(f.url);
-  if (unsafe) return unsafe;
   const { data, error } = await client
     .from(TABLE)
     .update({ ...f, group_key: writeKey(group, b.person) })
