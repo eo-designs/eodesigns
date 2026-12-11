@@ -3,7 +3,8 @@ import { cleanUrl } from '@/lib/wishlist';
 import { fetchWishlistPage, StoreFetchError, UnsafeWishlistUrl } from '@/lib/wishlist-fetch';
 
 // GET ?url=... -> { title, image, price, store, url, partial, note? }
-// Reads the product page's own tags (Open Graph, product JSON-LD, Amazon markup). No outside service.
+// Reads the product page's own tags (Open Graph, product JSON-LD, Amazon markup).
+// If the store blocks our server, falls back to the free Jina Reader (r.jina.ai).
 // If a store blocks us, we still return what the link itself tells us, so people can fill in
 // the rest and save. Only unsafe links are refused.
 export function decode(s: string) {
@@ -145,24 +146,9 @@ function fromLinkOnly(link: string) {
   });
 }
 
-export async function previewProduct(input: unknown) {
-  const url = cleanUrl(input);
-  if (!url) return NextResponse.json({ error: 'That doesn’t look like a link.' }, { status: 400 });
+type Details = { title?: string; image?: string; price: string | null; store: string };
 
-  let html: string;
-  let finalUrl: string;
-  try {
-    ({ html, url: finalUrl } = await fetchWishlistPage(url));
-  } catch (error) {
-    if (error instanceof UnsafeWishlistUrl) {
-      return NextResponse.json({ error: error.message }, { status: 400 });
-    }
-    // Blocked, timed out or an error page: keep the link (following any short-link redirect) and fill in what we can.
-    const reachedUrl = error instanceof StoreFetchError ? error.url : url;
-    console.warn('Wishlist product preview unavailable:', error instanceof Error ? error.message : 'Unknown error', prettyHost(reachedUrl));
-    return fromLinkOnly(reachedUrl);
-  }
-
+function parsePage(html: string, finalUrl: string): Details | null {
   const host = prettyHost(finalUrl);
   const meta = metaTags(html);
   const ld = fromJsonLd(html);
@@ -170,11 +156,10 @@ export async function previewProduct(input: unknown) {
   const pageTitle = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1];
 
   // A robot-check page instead of the product: treat it like being blocked.
-  if (pageTitle && BLOCKED_TITLE.test(decode(pageTitle)) && !ld.isProduct && !amz.title) return fromLinkOnly(finalUrl);
+  if (pageTitle && BLOCKED_TITLE.test(decode(pageTitle)) && !ld.isProduct && !amz.title) return null;
 
   let title = amz.title || ld.title || meta['og:title'] || meta['twitter:title'] || (pageTitle && decode(pageTitle));
   if (title && BLOCKED_TITLE.test(title)) title = undefined;
-  title = title || titleFromUrl(finalUrl);
 
   let image = amz.image || meta['og:image'] || meta['og:image:secure_url'] || meta['twitter:image'] || ld.image;
   try {
@@ -186,16 +171,70 @@ export async function previewProduct(input: unknown) {
     amz.price || ld.price || meta['product:price:amount'] || meta['og:price:amount'],
     ld.currency || meta['product:price:currency'] || meta['og:price:currency'],
   );
-  const store = meta['og:site_name'] || host;
+  return { title: title?.trim() || undefined, image, price, store: meta['og:site_name'] || host };
+}
 
+// Some stores (Amazon) block requests from cloud servers like Vercel. Jina Reader is a free
+// public page reader that fetches the page from its own network and returns the HTML.
+async function fetchViaReader(url: string): Promise<string | null> {
+  try {
+    const res = await fetch('https://r.jina.ai/' + url, {
+      headers: { 'X-Return-Format': 'html' },
+      signal: AbortSignal.timeout(20000),
+      cache: 'no-store',
+    });
+    return res.ok ? await res.text() : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function previewProduct(input: unknown) {
+  const url = cleanUrl(input);
+  if (!url) return NextResponse.json({ error: 'That doesn’t look like a link.' }, { status: 400 });
+
+  let finalUrl = url;
+  let found: Details | null = null;
+  try {
+    const page = await fetchWishlistPage(url);
+    finalUrl = page.url;
+    found = parsePage(page.html, finalUrl);
+  } catch (error) {
+    if (error instanceof UnsafeWishlistUrl) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
+    }
+    if (error instanceof StoreFetchError) finalUrl = error.url;
+    console.warn('Wishlist direct fetch failed:', error instanceof Error ? error.message : 'Unknown error', prettyHost(finalUrl));
+  }
+
+  // Blocked or missing details: try again through the page reader and fill in the gaps.
+  // finalUrl already passed the public-address checks above.
+  if (!found || !found.title || !found.image || !found.price) {
+    const html = await fetchViaReader(finalUrl);
+    const viaReader = html ? parsePage(html, finalUrl) : null;
+    if (viaReader) {
+      found = found
+        ? {
+            title: found.title || viaReader.title,
+            image: found.image || viaReader.image,
+            price: found.price || viaReader.price,
+            store: found.store,
+          }
+        : viaReader;
+    }
+  }
+
+  if (!found) return fromLinkOnly(finalUrl);
+
+  const title = found.title || titleFromUrl(finalUrl);
   // Not every wish is a product page (gift cards, experiences, a blog post). That's fine:
   // return what we found and let them fill in the rest.
   return NextResponse.json({
     url: finalUrl,
     title: title?.slice(0, 300) || null,
-    image: image || null,
-    price,
-    store: store.slice(0, 80),
-    partial: !title || !image || !price,
+    image: found.image || null,
+    price: found.price,
+    store: found.store.slice(0, 80),
+    partial: !title || !found.image || !found.price,
   });
 }

@@ -3,6 +3,7 @@ import { findGroup } from '@/lib/wishlist';
 import { previewProduct } from '@/lib/wishlist-product';
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 30;
 
 // GET ?url=&group= -> product details. Needs a family code so strangers can't use our server to fetch pages.
 export async function GET(req: Request) {
