@@ -10,20 +10,12 @@ import ipaddr from 'ipaddr.js';
 const MAX_BYTES = 3_000_000;
 const MAX_REDIRECTS = 5;
 
-// Look like a normal browser visit. Bare "bot" requests (no compression, few headers) are what
-// stores like Amazon block first.
 const HEADERS = {
   'User-Agent':
-    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-  Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
+  Accept: 'text/html,application/xhtml+xml',
   'Accept-Language': 'en-US,en;q=0.9',
   'Accept-Encoding': 'gzip, deflate, br',
-  'Cache-Control': 'no-cache',
-  'Upgrade-Insecure-Requests': '1',
-  'Sec-Fetch-Dest': 'document',
-  'Sec-Fetch-Mode': 'navigate',
-  'Sec-Fetch-Site': 'none',
-  'Sec-Fetch-User': '?1',
 };
 
 /** The link points somewhere we never visit (private network, odd port, etc.). */
@@ -81,7 +73,10 @@ function getResponse(url: URL, address: { address: string; family: number }, sig
         family: address.family,
         // Connect to the address we already checked (stops DNS tricks between the check and the visit).
         lookup: (_hostname, _options, callback) => callback(null, address.address, address.family),
-        headers: HEADERS,
+        // Target serves its price JSON-LD to link-preview crawlers, not browser requests.
+        headers: /(^|\.)target\.com$/i.test(url.hostname)
+          ? { ...HEADERS, 'User-Agent': 'Twitterbot/1.0' }
+          : HEADERS,
       },
       resolve,
     );

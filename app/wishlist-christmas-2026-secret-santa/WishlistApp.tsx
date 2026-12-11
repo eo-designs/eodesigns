@@ -378,13 +378,13 @@ function ItemForm({ groupCode, initial, onClose, onSave }: { groupCode: string; 
   const set = (k: keyof Draft) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
     setD((p) => ({ ...p, [k]: e.target.value }));
 
-  const lookup = async (raw: string): Promise<Draft | null> => {
+  const lookup = async (raw: string, force = false): Promise<Draft | null> => {
     const url = raw.trim().match(/https?:\/\/\S+/)?.[0]; // works even if they paste "Check this out! https://..."
     if (!url) {
       setErr('Enter a valid product link.');
       return null;
     }
-    if (url === lastLooked) return d;
+    if (!force && url === lastLooked) return d;
     setFetching(true);
     setHint('');
     setErr('');
@@ -412,7 +412,7 @@ function ItemForm({ groupCode, initial, onClose, onSave }: { groupCode: string; 
         store: j.store || d.store,
       };
       setD(next);
-      setLastLooked(url);
+      setLastLooked(next.url);
       // Store blocked us: the name is only a guess from the link, so show every field to check.
       const miss = new Set<Field>(j.note ? ['title', 'price', 'store'] : (['title', 'price', 'store'] as const).filter((k) => !next[k].trim()));
       setMissing(miss);
@@ -484,6 +484,16 @@ function ItemForm({ groupCode, initial, onClose, onSave }: { groupCode: string; 
               className="xwl-input mt-1"
             />
             <p className="mt-1 text-xs text-[#6b7280]">We’ll grab the name, price, photo and store for you.</p>
+            {looked && d.url.trim() && (
+              <button
+                type="button"
+                disabled={fetching}
+                onClick={() => lookup(d.url, true)}
+                className="mt-2 text-sm text-[#15803d] underline"
+              >
+                Refresh product details
+              </button>
+            )}
           </>
         )}
         {fetching && <p className="mt-2 text-sm text-[#15803d]">Asking the elves… 🧝</p>}
