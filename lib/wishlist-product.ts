@@ -1,0 +1,136 @@
+import { NextResponse } from 'next/server';
+import { cleanUrl } from '@/lib/wishlist';
+import { fetchWishlistPage, UnsafeWishlistUrl } from '@/lib/wishlist-fetch';
+
+// GET ?url=... -> { title, image, price, store, url }
+// Reads the product page's own tags (Open Graph, product JSON-LD, Amazon markup). No outside service.
+function decode(s: string) {
+  return s
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function metaTags(html: string) {
+  const out: Record<string, string> = {};
+  for (const tag of html.match(/<meta\b[^>]*>/gi) || []) {
+    const key = /(?:property|name|itemprop)\s*=\s*["']([^"']+)["']/i.exec(tag)?.[1]?.toLowerCase();
+    const val = /content\s*=\s*"([^"]*)"|content\s*=\s*'([^']*)'/i.exec(tag);
+    const content = val?.[1] ?? val?.[2];
+    if (key && content && !(key in out)) out[key] = decode(content);
+  }
+  return out;
+}
+
+type Found = { isProduct?: boolean; title?: string; image?: string; price?: string; currency?: string };
+
+function fromJsonLd(html: string): Found {
+  const blocks = html.match(/<script[^>]*application\/ld\+json[^>]*>[\s\S]*?<\/script>/gi) || [];
+  for (const block of blocks) {
+    let json: unknown;
+    try {
+      json = JSON.parse(block.replace(/^<script[^>]*>|<\/script>$/gi, '').trim());
+    } catch {
+      continue;
+    }
+    const stack: unknown[] = [json];
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      if (Array.isArray(node)) {
+        stack.push(...node);
+        continue;
+      }
+      const o = node as Record<string, any>;
+      const type = ([] as string[]).concat(o['@type'] || []).map(String);
+      if (type.some((t) => /^(?:https?:\/\/schema\.org\/)?(?:product|productgroup)$/i.test(t))) {
+        const img = Array.isArray(o.image) ? o.image[0] : o.image;
+        const offers = Array.isArray(o.offers) ? o.offers[0] : o.offers;
+        return {
+          isProduct: true,
+          title: typeof o.name === 'string' ? decode(o.name) : undefined,
+          image: typeof img === 'string' ? img : img?.url,
+          price: offers ? String(offers.price ?? offers.lowPrice ?? '') || undefined : undefined,
+          currency: offers?.priceCurrency,
+        };
+      }
+      if (o['@graph']) stack.push(o['@graph']);
+    }
+  }
+  return {};
+}
+
+function fromAmazon(html: string): Found {
+  const title = /id=["']productTitle["'][^>]*>([\s\S]*?)<\/span>/i.exec(html)?.[1];
+  const image =
+    /data-old-hires=["']([^"']+)["']/i.exec(html)?.[1] || /"hiRes":"(https:[^"]+)"/.exec(html)?.[1];
+  const price = /class=["']a-offscreen["'][^>]*>\s*([^<]+)</i.exec(html)?.[1];
+  return { title: title && decode(title), image: image || undefined, price: price && decode(price) };
+}
+
+function formatPrice(price?: string, currency?: string) {
+  if (!price) return null;
+  const p = price.trim();
+  if (/^[\d.,]+$/.test(p)) {
+    const n = Number(p.replace(/,/g, ''));
+    if (!Number.isFinite(n) || n <= 0) return null;
+    return (!currency || currency === 'USD' ? '$' : currency + ' ') + n.toFixed(2);
+  }
+  return p.slice(0, 40);
+}
+
+export async function previewProduct(input: unknown) {
+  const url = cleanUrl(input);
+  if (!url) return NextResponse.json({ error: 'That doesn’t look like a link.' }, { status: 400 });
+
+  let html: string;
+  let finalUrl: string;
+  try {
+    ({ html, url: finalUrl } = await fetchWishlistPage(url));
+  } catch (error) {
+    if (error instanceof UnsafeWishlistUrl) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
+    }
+    console.warn('Wishlist product preview unavailable:', error instanceof Error ? error.message : 'Unknown error');
+    return NextResponse.json({ error: 'Could not check this store. Enter the product details manually.' }, { status: 502 });
+  }
+
+  const host = new URL(finalUrl).hostname.replace(/^www\./, '');
+  const meta = metaTags(html);
+  const ld = fromJsonLd(html);
+  const amz = /amazon\./i.test(host) ? fromAmazon(html) : {};
+  const productType = meta['og:type'] || meta['twitter:card'];
+  if (!ld.isProduct && !/^product(?:\.item)?$/i.test(productType || '') && !amz.title) {
+    return NextResponse.json({ error: 'This does not appear to be a product page.' }, { status: 422 });
+  }
+  const pageTitle = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1];
+
+  let title = amz.title || ld.title || meta['og:title'] || meta['twitter:title'] || (pageTitle && decode(pageTitle));
+  if (title && /robot check|captcha|access denied|just a moment/i.test(title)) title = undefined;
+  let image = amz.image || meta['og:image'] || meta['og:image:secure_url'] || meta['twitter:image'] || ld.image;
+  try {
+    image = image ? new URL(image, finalUrl).toString() : undefined;
+  } catch {
+    image = undefined;
+  }
+  const price = formatPrice(
+    amz.price || ld.price || meta['product:price:amount'] || meta['og:price:amount'],
+    ld.currency || meta['product:price:currency'] || meta['og:price:currency'],
+  );
+  const store = meta['og:site_name'] || host;
+
+  return NextResponse.json({
+    url: finalUrl,
+    title: title?.slice(0, 300) || null,
+    image: image || null,
+    price,
+    store: store.slice(0, 80),
+    partial: !title || !image,
+  });
+}
+
