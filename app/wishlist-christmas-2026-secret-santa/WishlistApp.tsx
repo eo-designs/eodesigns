@@ -260,7 +260,8 @@ function Lists({ group, me, onSwitch, onLeave }: { group: Group; me: string; onS
       <div className="mt-6 flex flex-wrap justify-center gap-2">
         {group.names.map((n) => (
           <button key={n} onClick={() => setView(n)} className={`xwl-chip ${view === n ? 'xwl-chip-on' : ''}`}>
-            {n === me ? 'Me' : n}
+            {n}
+            {n === me && <span className="ml-1">(me)</span>}
             {count(n) > 0 && <span className="ml-1 opacity-70">({count(n)})</span>}
           </button>
         ))}
