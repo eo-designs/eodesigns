@@ -1,11 +1,28 @@
 import { NextResponse } from 'next/server';
-import { TABLE, clean, cleanUrl, db, findGroup } from '@/lib/wishlist';
-import { previewProduct } from '@/lib/wishlist-product';
+import { SHARED_KEY, TABLE, clean, cleanUrl, db, findGroup, isShared, keysFor, writeKey } from '@/lib/wishlist';
+import { UnsafeWishlistUrl, validateUrl } from '@/lib/wishlist-fetch';
 
 export const dynamic = 'force-dynamic';
 
+type Row = {
+  id: string;
+  group_key: string;
+  person: string;
+  url: string | null;
+  title: string;
+  image: string | null;
+  price: string | null;
+  store: string | null;
+  notes: string | null;
+  created_at: string;
+};
+
 const notConfigured = () => NextResponse.json({ configured: false }, { status: 503 });
 const bad = (msg: string, status = 400) => NextResponse.json({ error: msg }, { status });
+const dbError = (where: string, error: { message: string }) => {
+  console.error(`Wishlist ${where} failed:`, error.message);
+  return bad('Something went wrong saving that. Try again.', 500);
+};
 
 function fields(b: Record<string, unknown>) {
   return {
@@ -18,27 +35,71 @@ function fields(b: Record<string, unknown>) {
   };
 }
 
-async function validateProductUrl(input: unknown) {
-  if (input === null || input === undefined || input === '') return null;
-  const result = await previewProduct(input);
-  if (result.ok || result.status === 502) return null;
-  const body: { error: string } = await result.json();
-  return bad(body.error, result.status);
+// Saving only stores the link (we never visit it here), so a quick shape check is enough:
+// http(s), a normal port, a real domain name.
+function unsafeLink(url: string | null) {
+  if (!url) return null;
+  try {
+    validateUrl(new URL(url));
+    return null;
+  } catch (e) {
+    return bad(e instanceof UnsafeWishlistUrl ? e.message : 'That doesn’t look like a link.');
+  }
 }
 
-// GET ?group=oregel -> all items for that family
+// Same wish added in two families before lists were shared → keep one.
+const dupKey = (r: Row) =>
+  `${r.person}|${(r.url || '').replace(/#.*$/, '').toLowerCase() || 'title:' + r.title.trim().toLowerCase()}|${(r.notes || '').trim().toLowerCase()}`;
+
+/**
+ * Shared people (in more than one family) have one list under group_key "shared".
+ * Items they added before sharing existed are moved there, and exact duplicates removed. Runs once, harmlessly after.
+ */
+async function mergeShared(client: NonNullable<ReturnType<typeof db>>, rows: Row[]) {
+  const stray = rows.filter((r) => r.group_key !== SHARED_KEY);
+  if (!stray.length) return rows;
+  const seen = new Map<string, Row>();
+  const dupes: string[] = [];
+  for (const r of [...rows].sort((a, b) => a.created_at.localeCompare(b.created_at))) {
+    const k = dupKey(r);
+    if (seen.has(k)) dupes.push(r.id);
+    else seen.set(k, r);
+  }
+  const move = stray.filter((r) => !dupes.includes(r.id)).map((r) => r.id);
+  if (move.length) {
+    const { error } = await client.from(TABLE).update({ group_key: SHARED_KEY }).in('id', move);
+    if (error) console.error('Wishlist merge (move) failed:', error.message);
+  }
+  if (dupes.length) {
+    const { error } = await client.from(TABLE).delete().in('id', dupes);
+    if (error) console.error('Wishlist merge (dedupe) failed:', error.message);
+  }
+  return [...seen.values()].map((r) => ({ ...r, group_key: SHARED_KEY }));
+}
+
+// GET ?group=oregel -> all items for that family (shared people's lists included)
 export async function GET(req: Request) {
   const client = db();
   if (!client) return notConfigured();
   const group = findGroup(new URL(req.url).searchParams.get('group'));
   if (!group) return bad('Unknown group', 404);
-  const { data, error } = await client
-    .from(TABLE)
-    .select('*')
-    .eq('group_key', group.key)
-    .order('created_at', { ascending: true });
-  if (error) return bad(error.message, 500);
-  return NextResponse.json({ items: data });
+
+  const { data: own, error } = await client.from(TABLE).select('*').eq('group_key', group.key);
+  if (error) return dbError('load', error);
+  let items = ((own || []) as Row[]).filter((r) => !isShared(r.person));
+
+  const sharedHere = group.names.filter(isShared);
+  if (sharedHere.length) {
+    const keys = [...new Set(sharedHere.flatMap((p) => keysFor(group, p)))];
+    const { data: shared, error: e2 } = await client.from(TABLE).select('*').in('person', sharedHere).in('group_key', keys);
+    if (e2) return dbError('load shared', e2);
+    // only rows that really belong to each person (their own families or the shared list)
+    const mine = ((shared || []) as Row[]).filter((r) => keysFor(group, r.person).includes(r.group_key));
+    items = items.concat(await mergeShared(client, mine));
+  }
+
+  items.sort((a, b) => a.created_at.localeCompare(b.created_at));
+  return NextResponse.json({ items });
 }
 
 // POST { group, person, url, title, image, price, store, notes }
@@ -50,14 +111,14 @@ export async function POST(req: Request) {
   if (!group || !group.names.includes(b.person)) return bad('Unknown group or person', 404);
   const f = fields(b);
   if (!f.title) return bad('Item needs a name');
-  const invalidUrl = await validateProductUrl(b.url);
-  if (invalidUrl) return invalidUrl;
+  const unsafe = unsafeLink(f.url);
+  if (unsafe) return unsafe;
   const { data, error } = await client
     .from(TABLE)
-    .insert({ group_key: group.key, person: b.person, ...f })
+    .insert({ group_key: writeKey(group, b.person), person: b.person, ...f })
     .select()
     .single();
-  if (error) return bad(error.message, 500);
+  if (error) return dbError('add', error);
   return NextResponse.json({ item: data });
 }
 
@@ -70,17 +131,17 @@ export async function PATCH(req: Request) {
   if (!group || !group.names.includes(b.person) || typeof b.id !== 'string') return bad('Bad request');
   const f = fields(b);
   if (!f.title) return bad('Item needs a name');
-  const invalidUrl = await validateProductUrl(b.url);
-  if (invalidUrl) return invalidUrl;
+  const unsafe = unsafeLink(f.url);
+  if (unsafe) return unsafe;
   const { data, error } = await client
     .from(TABLE)
-    .update(f)
+    .update({ ...f, group_key: writeKey(group, b.person) })
     .eq('id', b.id)
-    .eq('group_key', group.key)
+    .in('group_key', keysFor(group, b.person))
     .eq('person', b.person)
     .select()
     .single();
-  if (error) return bad(error.message, 500);
+  if (error) return dbError('edit', error);
   return NextResponse.json({ item: data });
 }
 
@@ -93,8 +154,12 @@ export async function DELETE(req: Request) {
   const person = p.get('person');
   const id = p.get('id');
   if (!group || !person || !group.names.includes(person) || !id) return bad('Bad request');
-  const { error } = await client.from(TABLE).delete().eq('id', id).eq('group_key', group.key).eq('person', person);
-  if (error) return bad(error.message, 500);
+  const { error } = await client
+    .from(TABLE)
+    .delete()
+    .eq('id', id)
+    .in('group_key', keysFor(group, person))
+    .eq('person', person);
+  if (error) return dbError('remove', error);
   return NextResponse.json({ ok: true });
 }
-

@@ -22,6 +22,27 @@ export function findGroup(code: unknown): Group | null {
   return GROUPS[code.trim().toLowerCase()] ?? null;
 }
 
+// People who are in more than one family keep ONE wish list that shows up in every family
+// they're in (stored under group_key "shared"). Add a name here to share it; it must be the
+// same person in each family it appears in.
+export const SHARED_PEOPLE = ['Edgar', 'Holly'];
+export const SHARED_KEY = 'shared';
+
+export const isShared = (person: string) => SHARED_PEOPLE.includes(person);
+
+/** Families this person is in (by label), e.g. ["Oregel Family", "Shelton Family"]. */
+export const familiesOf = (person: string) =>
+  Object.values(GROUPS).filter((g) => g.names.includes(person)).map((g) => g.label);
+
+/** Where new items for this person are saved. */
+export const writeKey = (group: Group, person: string) => (isShared(person) ? SHARED_KEY : group.key);
+
+/** Every group_key this person's items may be under (older shared items may still sit under a family key). */
+export const keysFor = (group: Group, person: string) =>
+  isShared(person)
+    ? [SHARED_KEY, ...Object.values(GROUPS).filter((g) => g.names.includes(person)).map((g) => g.key)]
+    : [group.key];
+
 export const TABLE = 'wishlist_items';
 
 // Uses the service role key on the server only (never sent to the browser).

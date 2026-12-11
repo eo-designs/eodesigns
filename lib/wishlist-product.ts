@@ -1,17 +1,21 @@
 import { NextResponse } from 'next/server';
 import { cleanUrl } from '@/lib/wishlist';
-import { fetchWishlistPage, UnsafeWishlistUrl } from '@/lib/wishlist-fetch';
+import { fetchWishlistPage, StoreFetchError, UnsafeWishlistUrl } from '@/lib/wishlist-fetch';
 
-// GET ?url=... -> { title, image, price, store, url }
+// GET ?url=... -> { title, image, price, store, url, partial, note? }
 // Reads the product page's own tags (Open Graph, product JSON-LD, Amazon markup). No outside service.
-function decode(s: string) {
+// If a store blocks us, we still return what the link itself tells us, so people can fill in
+// the rest and save. Only unsafe links are refused.
+export function decode(s: string) {
   return s
     .replace(/&amp;/g, '&')
     .replace(/&quot;/g, '"')
     .replace(/&#0?39;|&apos;/g, "'")
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
-    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -73,6 +77,45 @@ function fromAmazon(html: string): Found {
   return { title: title && decode(title), image: image || undefined, price: price && decode(price) };
 }
 
+/**
+ * When a store won't let us read the page, the link itself often still names the product:
+ * most stores put a readable "slug" in the URL (e.g. /Cozy-Flannel-Pajamas/dp/…, /ip/kids-bike-16in/123).
+ * Picks the longest path segment made of words.
+ */
+export function titleFromUrl(link: string): string | undefined {
+  let path: string;
+  try {
+    path = new URL(link).pathname;
+  } catch {
+    return undefined;
+  }
+  let best: string | undefined;
+  for (const raw of path.split('/')) {
+    let seg: string;
+    try {
+      seg = decodeURIComponent(raw).replace(/\.(html?|aspx?|php)$/i, '');
+    } catch {
+      continue;
+    }
+    const words = seg.split(/[-_+]+/).filter(Boolean);
+    const wordy = words.filter((w) => /[a-z]{2,}/i.test(w));
+    // needs at least 2 real words, and mostly words (not an ID like "A-88812345" or "B0D1XD1ZV3")
+    if (wordy.length < 2 || wordy.length < words.length / 2) continue;
+    const text = words.join(' ');
+    if (!best || text.length > best.length) best = text;
+  }
+  return best ? (best.charAt(0).toUpperCase() + best.slice(1)).slice(0, 300) : undefined;
+}
+
+/** "www.target.com" -> "target.com" (used as the store name when the page doesn't say). */
+const prettyHost = (link: string) => {
+  try {
+    return new URL(link).hostname.replace(/^www\./, '');
+  } catch {
+    return '';
+  }
+};
+
 function formatPrice(price?: string, currency?: string) {
   if (!price) return null;
   const p = price.trim();
@@ -82,6 +125,24 @@ function formatPrice(price?: string, currency?: string) {
     return (!currency || currency === 'USD' ? '$' : currency + ' ') + n.toFixed(2);
   }
   return p.slice(0, 40);
+}
+
+const BLOCKED_TITLE = /robot check|captcha|access denied|just a moment|attention required|page not found|sorry! something went wrong/i;
+
+/** The store blocked us or sent a robot check: still return what the link itself tells us. */
+function fromLinkOnly(link: string) {
+  const title = titleFromUrl(link);
+  return NextResponse.json({
+    url: link,
+    title: title || null,
+    image: null,
+    price: null,
+    store: prettyHost(link).slice(0, 80) || null,
+    partial: true,
+    note: title
+      ? 'This store didn’t let us read the page. Check the name and add the price.'
+      : 'This store didn’t let us read the page. Type the name and price below.',
+  });
 }
 
 export async function previewProduct(input: unknown) {
@@ -96,22 +157,25 @@ export async function previewProduct(input: unknown) {
     if (error instanceof UnsafeWishlistUrl) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
-    console.warn('Wishlist product preview unavailable:', error instanceof Error ? error.message : 'Unknown error');
-    return NextResponse.json({ error: 'Could not check this store. Enter the product details manually.' }, { status: 502 });
+    // Blocked, timed out or an error page: keep the link (following any short-link redirect) and fill in what we can.
+    const reachedUrl = error instanceof StoreFetchError ? error.url : url;
+    console.warn('Wishlist product preview unavailable:', error instanceof Error ? error.message : 'Unknown error', prettyHost(reachedUrl));
+    return fromLinkOnly(reachedUrl);
   }
 
-  const host = new URL(finalUrl).hostname.replace(/^www\./, '');
+  const host = prettyHost(finalUrl);
   const meta = metaTags(html);
   const ld = fromJsonLd(html);
-  const amz = /amazon\./i.test(host) ? fromAmazon(html) : {};
-  const productType = meta['og:type'] || meta['twitter:card'];
-  if (!ld.isProduct && !/^product(?:\.item)?$/i.test(productType || '') && !amz.title) {
-    return NextResponse.json({ error: 'This does not appear to be a product page.' }, { status: 422 });
-  }
+  const amz = /(^|\.)amazon\./i.test(host) ? fromAmazon(html) : {};
   const pageTitle = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1];
 
+  // A robot-check page instead of the product: treat it like being blocked.
+  if (pageTitle && BLOCKED_TITLE.test(decode(pageTitle)) && !ld.isProduct && !amz.title) return fromLinkOnly(finalUrl);
+
   let title = amz.title || ld.title || meta['og:title'] || meta['twitter:title'] || (pageTitle && decode(pageTitle));
-  if (title && /robot check|captcha|access denied|just a moment/i.test(title)) title = undefined;
+  if (title && BLOCKED_TITLE.test(title)) title = undefined;
+  title = title || titleFromUrl(finalUrl);
+
   let image = amz.image || meta['og:image'] || meta['og:image:secure_url'] || meta['twitter:image'] || ld.image;
   try {
     image = image ? new URL(image, finalUrl).toString() : undefined;
@@ -124,13 +188,14 @@ export async function previewProduct(input: unknown) {
   );
   const store = meta['og:site_name'] || host;
 
+  // Not every wish is a product page (gift cards, experiences, a blog post). That's fine:
+  // return what we found and let them fill in the rest.
   return NextResponse.json({
     url: finalUrl,
     title: title?.slice(0, 300) || null,
     image: image || null,
     price,
     store: store.slice(0, 80),
-    partial: !title || !image,
+    partial: !title || !image || !price,
   });
 }
-

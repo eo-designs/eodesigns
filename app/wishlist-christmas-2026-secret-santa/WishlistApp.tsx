@@ -7,7 +7,7 @@ const GROUP_KEY = 'xmas-wl:group';
 const ME_KEY = 'xmas-wl:me';
 const localKey = (g: string) => `xmas-wl:items:${g}`;
 
-type Group = { key: string; label: string; names: string[]; configured: boolean };
+type Group = { key: string; label: string; names: string[]; configured: boolean; shared?: Record<string, string[]> };
 type Item = {
   id: string;
   person: string;
@@ -268,6 +268,11 @@ function Lists({ group, me, onSwitch, onLeave }: { group: Group; me: string; onS
           <h2 className="xwl-title text-3xl" style={{ color: '#14532d', textShadow: 'none' }}>{mine ? 'My wish list' : `${view}’s list`}</h2>
           {mine && <button onClick={() => setEditing('new')} className="xwl-btn shrink-0">+ Add</button>}
         </div>
+        {group.configured && group.shared?.[view] && (
+          <p className="mt-1 text-sm text-[#15803d]">
+            🔗 {mine ? 'Your' : `${view}’s`} list is shared with {group.shared[view].join(' and ')}, so it only needs to be added once.
+          </p>
+        )}
         {err && <p className="mt-3 text-sm font-medium text-[#b91c1c]">{err}</p>}
         {!items ? (
           <p className="mt-4 text-[#6b7280]">Loading…</p>
@@ -288,7 +293,7 @@ function Lists({ group, me, onSwitch, onLeave }: { group: Group; me: string; onS
         <button onClick={onLeave} className="text-sm text-[#fdf6e3]/70 underline">Use a different family code</button>
       </p>
 
-      {editing && <ItemForm initial={editing === 'new' ? null : editing} onClose={() => setEditing(null)} onSave={save} />}
+      {editing && <ItemForm groupKey={group.key} initial={editing === 'new' ? null : editing} onClose={() => setEditing(null)} onSave={save} />}
     </div>
   );
 }
@@ -297,12 +302,7 @@ function ItemRow({ item, mine, onEdit, onRemove }: { item: Item; mine: boolean; 
   const body = (
     <div className="flex gap-3">
       <div className="flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-white ring-1 ring-black/5">
-        {item.image ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img src={item.image} alt={item.title} referrerPolicy="no-referrer" className="h-full w-full object-contain" />
-        ) : (
-          <span className="text-3xl">🎁</span>
-        )}
+        <Thumb src={item.image} alt={item.title} />
       </div>
       <div className="min-w-0 flex-1">
         <h3 className="line-clamp-2 font-semibold leading-snug text-[#1f2937] hover:underline">{item.title}</h3>
@@ -331,9 +331,27 @@ function ItemRow({ item, mine, onEdit, onRemove }: { item: Item; mine: boolean; 
   );
 }
 
+/** Product photo, or a gift if there isn't one (or the store's photo won't load). */
+function Thumb({ src, alt }: { src: string | null; alt: string }) {
+  const [broken, setBroken] = useState(false);
+  useEffect(() => setBroken(false), [src]);
+  if (!src || broken) return <span className="text-3xl">🎁</span>;
+  return (
+    // eslint-disable-next-line @next/next/no-img-element
+    <img
+      src={src}
+      alt={alt}
+      referrerPolicy="no-referrer"
+      onError={() => setBroken(true)}
+      onLoad={(e) => e.currentTarget.naturalWidth <= 1 && setBroken(true)}
+      className="h-full w-full object-contain"
+    />
+  );
+}
+
 // ---------------------------------------------------------------- add / edit
 // Paste a link → name, price, photo and store fill in. Only fields we couldn't read are shown; notes always.
-function ItemForm({ initial, onClose, onSave }: { initial: Item | null; onClose: () => void; onSave: (d: Draft) => Promise<void> }) {
+function ItemForm({ groupKey, initial, onClose, onSave }: { groupKey: string; initial: Item | null; onClose: () => void; onSave: (d: Draft) => Promise<void> }) {
   const [d, setD] = useState<Draft>(
     initial
       ? {
@@ -370,7 +388,7 @@ function ItemForm({ initial, onClose, onSave }: { initial: Item | null; onClose:
     setHint('');
     setErr('');
     try {
-      const r = await fetch(`${API}/preview?url=${encodeURIComponent(url)}`);
+      const r = await fetch(`${API}/preview?${new URLSearchParams({ url, group: groupKey })}`);
       const j = await r.json();
       if (!r.ok && r.status !== 502) {
         setErr(j.error || 'Could not check this link.');
@@ -394,9 +412,13 @@ function ItemForm({ initial, onClose, onSave }: { initial: Item | null; onClose:
       };
       setD(next);
       setLastLooked(url);
-      const miss = new Set((['title', 'price', 'store'] as const).filter((k) => !next[k].trim()));
+      // Store blocked us: the name is only a guess from the link, so show every field to check.
+      const miss = new Set<Field>(j.note ? ['title', 'price', 'store'] : (['title', 'price', 'store'] as const).filter((k) => !next[k].trim()));
       setMissing(miss);
-      setHint(miss.size === 0 ? '✨ Found it!' : miss.has('title') ? 'That store didn’t share details. Type the name below.' : 'Got most of it — fill in what’s missing.');
+      setHint(
+        j.note ||
+          (miss.size === 0 ? '✨ Found it!' : miss.has('title') ? 'That store didn’t share details. Type the name below.' : 'Got most of it — fill in what’s missing.'),
+      );
       return next;
     } catch {
       setErr('Could not check this link. Please try again.');
@@ -468,13 +490,8 @@ function ItemForm({ initial, onClose, onSave }: { initial: Item | null; onClose:
 
         {(d.image || d.title) && (
           <div className="mt-4 flex gap-3 rounded-xl bg-[#f3efe2] p-3">
-            <div className="flex h-20 w-20 shrink-0 items-center justify-center rounded-lg bg-white">
-              {d.image ? (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img src={d.image} alt="" referrerPolicy="no-referrer" className="h-full w-full object-contain" />
-              ) : (
-                <span className="text-3xl">🎁</span>
-              )}
+            <div className="flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-white">
+              <Thumb src={d.image} alt="" />
             </div>
             <div className="min-w-0 text-sm">
               <p className="line-clamp-2 font-semibold">{d.title || 'Untitled'}</p>
