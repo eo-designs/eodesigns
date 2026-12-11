@@ -7,7 +7,8 @@ const GROUP_KEY = 'xmas-wl:group';
 const ME_KEY = 'xmas-wl:me';
 const localKey = (g: string) => `xmas-wl:items:${g}`;
 
-type Group = { key: string; label: string; names: string[]; configured: boolean; shared?: Record<string, string[]> };
+// `code` is what people type (sent with every request); `key` only names this device's preview-mode storage.
+type Group = { key: string; code: string; label: string; names: string[]; configured: boolean; shared?: Record<string, string[]> };
 type Item = {
   id: string;
   person: string;
@@ -57,7 +58,7 @@ function store(g: Group) {
   return {
     async list(): Promise<Item[]> {
       if (!g.configured) return readLocal();
-      return (await call('GET', undefined, `?group=${g.key}`)).items;
+      return (await call('GET', undefined, `?${new URLSearchParams({ group: g.code })}`)).items;
     },
     async add(person: string, d: Draft): Promise<Item> {
       if (!g.configured) {
@@ -65,7 +66,7 @@ function store(g: Group) {
         writeLocal([...readLocal(), item]);
         return item;
       }
-      return (await call('POST', { group: g.key, person, ...toRow(d) })).item;
+      return (await call('POST', { group: g.code, person, ...toRow(d) })).item;
     },
     async update(person: string, id: string, d: Draft): Promise<Item> {
       if (!g.configured) {
@@ -73,11 +74,11 @@ function store(g: Group) {
         writeLocal(all);
         return all.find((i) => i.id === id)!;
       }
-      return (await call('PATCH', { id, group: g.key, person, ...toRow(d) })).item;
+      return (await call('PATCH', { id, group: g.code, person, ...toRow(d) })).item;
     },
     async remove(person: string, id: string) {
       if (!g.configured) return writeLocal(readLocal().filter((i) => i.id !== id));
-      const qs = new URLSearchParams({ id, group: g.key, person });
+      const qs = new URLSearchParams({ id, group: g.code, person });
       await call('DELETE', undefined, `?${qs}`);
     },
   };
@@ -120,7 +121,7 @@ export default function WishlistApp() {
         ) : !group ? (
           <CodeScreen
             onFound={(g) => {
-              localStorage.setItem(GROUP_KEY, g.key);
+              localStorage.setItem(GROUP_KEY, g.code); // remember the code, not the storage key
               setGroup(g);
             }}
           />
@@ -210,7 +211,7 @@ function Lists({ group, me, onSwitch, onLeave }: { group: Group; me: string; onS
       setErr(e.message);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [group.key, group.configured]);
+  }, [group.code, group.configured]);
 
   useEffect(() => {
     load();
@@ -293,7 +294,7 @@ function Lists({ group, me, onSwitch, onLeave }: { group: Group; me: string; onS
         <button onClick={onLeave} className="text-sm text-[#fdf6e3]/70 underline">Use a different family code</button>
       </p>
 
-      {editing && <ItemForm groupKey={group.key} initial={editing === 'new' ? null : editing} onClose={() => setEditing(null)} onSave={save} />}
+      {editing && <ItemForm groupCode={group.code} initial={editing === 'new' ? null : editing} onClose={() => setEditing(null)} onSave={save} />}
     </div>
   );
 }
@@ -351,7 +352,7 @@ function Thumb({ src, alt }: { src: string | null; alt: string }) {
 
 // ---------------------------------------------------------------- add / edit
 // Paste a link → name, price, photo and store fill in. Only fields we couldn't read are shown; notes always.
-function ItemForm({ groupKey, initial, onClose, onSave }: { groupKey: string; initial: Item | null; onClose: () => void; onSave: (d: Draft) => Promise<void> }) {
+function ItemForm({ groupCode, initial, onClose, onSave }: { groupCode: string; initial: Item | null; onClose: () => void; onSave: (d: Draft) => Promise<void> }) {
   const [d, setD] = useState<Draft>(
     initial
       ? {
@@ -388,7 +389,7 @@ function ItemForm({ groupKey, initial, onClose, onSave }: { groupKey: string; in
     setHint('');
     setErr('');
     try {
-      const r = await fetch(`${API}/preview?${new URLSearchParams({ url, group: groupKey })}`);
+      const r = await fetch(`${API}/preview?${new URLSearchParams({ url, group: groupCode })}`);
       const j = await r.json();
       if (!r.ok && r.status !== 502) {
         setErr(j.error || 'Could not check this link.');

@@ -77,7 +77,7 @@ async function mergeShared(client: NonNullable<ReturnType<typeof db>>, rows: Row
   return [...seen.values()].map((r) => ({ ...r, group_key: SHARED_KEY }));
 }
 
-// GET ?group=oregel -> all items for that family (shared people's lists included)
+// GET ?group=<family code> -> all items for that family (shared people's lists included)
 export async function GET(req: Request) {
   const client = db();
   if (!client) return notConfigured();
@@ -102,7 +102,7 @@ export async function GET(req: Request) {
   return NextResponse.json({ items });
 }
 
-// POST { group, person, url, title, image, price, store, notes }
+// POST { group (the family code), person, url, title, image, price, store, notes }
 export async function POST(req: Request) {
   const client = db();
   if (!client) return notConfigured();
